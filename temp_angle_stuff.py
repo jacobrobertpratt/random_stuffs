@@ -285,16 +285,90 @@ def find_template_angle(
 
     return best_angle, best_bounding_box
 
+import cv2
+import numpy as np
+
+
 def draw_rotated_bounding_box(
     source: np.ndarray,
     bounding_box: np.ndarray,
+    angle: np.float32,
     color: tuple[int, int, int] = (0, 255, 0),
-    thickness: int = 2
+    thickness: int = 2,
+    show_center_line: bool = True,
+    show_angle: bool = True,
+    line_extension: float = 15.0,
+    font_scale: float = 0.5
 ) -> np.ndarray:
-    """Draw an oriented bounding box on a copy of the source image."""
+    """
+    Draw an oriented bounding box with an optional orientation
+    line and rotation angle.
+
+    Parameters
+    ----------
+    source : np.ndarray
+        Source image.
+
+    bounding_box : np.ndarray
+        Four ordered bounding box corners with shape (4, 2).
+
+    angle : np.float32
+        Clockwise rotation angle in degrees.
+
+    color : tuple[int, int, int]
+        Drawing color in BGR format.
+
+    thickness : int
+        Line thickness in pixels.
+
+    show_center_line : bool
+        Draw the orientation line.
+
+    show_angle : bool
+        Display the rotation angle.
+
+    line_extension : float
+        Distance in pixels to extend the orientation line
+        beyond the bounding box.
+
+    font_scale : float
+        Rotation angle text size.
+
+    Returns
+    -------
+    np.ndarray
+        Annotated copy of the source image.
+    """
 
     result = source.copy()
 
+    if result.ndim == 2:
+        result = cv2.cvtColor(result, cv2.COLOR_GRAY2BGR)
+
+    bounding_box = np.asarray(bounding_box, dtype=np.float32)
+
+    # Calculate the center of the bounding box.
+    center = np.mean(bounding_box, axis=0)
+
+    # Calculate the midpoint of the rotated top edge.
+    top_center = (bounding_box[0] + bounding_box[1]) / 2.0
+
+    # Calculate the orientation unit vector.
+    direction = top_center - center
+    length = np.linalg.norm(direction)
+
+    if length == 0:
+        raise ValueError("Degenerate bounding box.")
+
+    direction /= length
+
+    # Calculate the extended endpoint.
+    endpoint = top_center + direction * line_extension
+
+    def point(coordinates: np.ndarray) -> tuple[int, int]:
+        return tuple(map(int, np.round(coordinates)))
+
+    # Draw the rotated bounding box.
     cv2.polylines(
         result,
         [np.round(bounding_box).astype(np.int32)],
@@ -304,10 +378,56 @@ def draw_rotated_bounding_box(
         lineType=cv2.LINE_AA
     )
 
+    # Draw the orientation line.
+    if show_center_line:
+        cv2.line(
+            result,
+            point(center),
+            point(endpoint),
+            color=color,
+            thickness=thickness,
+            lineType=cv2.LINE_AA
+        )
+
+    # Draw the rotation angle.
+    if show_angle:
+        text = f"{float(angle) % 360.0:.2f} deg"
+
+        font = cv2.FONT_HERSHEY_SIMPLEX
+
+        (text_width, text_height), baseline = cv2.getTextSize(
+            text,
+            font,
+            font_scale,
+            thickness
+        )
+
+        # Position the text beyond the orientation line.
+        anchor = endpoint if show_center_line else top_center
+        text_center = anchor + direction * 12.0
+
+        x = int(text_center[0] - text_width / 2)
+        y = int(text_center[1] + text_height / 2)
+
+        # Keep the text within the image boundaries.
+        x = max(0, min(x, result.shape[1] - text_width - 1))
+        y = max(text_height, min(y, result.shape[0] - baseline - 1))
+
+        cv2.putText(
+            result,
+            text,
+            (x, y),
+            font,
+            font_scale,
+            color,
+            thickness,
+            lineType=cv2.LINE_AA
+        )
+
     return result
 
 if __name__ == "__main__":
-    
+
     source = cv2.imread("source.png")
     template = cv2.imread("template.png")
 
