@@ -2,12 +2,17 @@ import cv2
 import numpy as np
 
 
+import cv2
+import numpy as np
+
+
 def find_template_angle(
     source: np.ndarray,
     template: np.ndarray
-) -> np.float32:
+) -> tuple[np.float32, np.ndarray]:
     """
-    Find the clockwise rotation of a template within a source image.
+    Find the rotation angle and oriented bounding box of a template
+    within a source image.
 
     Parameters
     ----------
@@ -19,8 +24,12 @@ def find_template_angle(
 
     Returns
     -------
-    np.float32
+    angle : np.float32
         Clockwise rotation angle in degrees within [0, 360).
+
+    bounding_box : np.ndarray
+        Four bounding box corner coordinates with shape (4, 2)
+        and dtype np.float32.
     """
 
     def prepare_image(image: np.ndarray) -> np.ndarray:
@@ -65,6 +74,7 @@ def find_template_angle(
 
     center = ((w - 1) / 2.0, (h - 1) / 2.0)
 
+    # Original template corners in clockwise order.
     corners = np.array([
         [0, 0],
         [w - 1, 0],
@@ -74,8 +84,10 @@ def find_template_angle(
 
     template_mask = np.ones((h, w), dtype=np.float32)
 
-    def rotate_template(angle: float):
-        """Rotate the template without clipping its contents."""
+    def rotate_template(
+        angle: float
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Rotate the template and retain its transformation matrix."""
 
         matrix = cv2.getRotationMatrix2D(center, -angle, 1.0)
 
@@ -104,74 +116,90 @@ def find_template_angle(
             flags=cv2.INTER_LINEAR
         )
 
-        # Exclude interpolated pixels along the template boundary.
+        # Exclude partially interpolated boundary pixels.
         mask = (mask >= 0.999).astype(np.uint8)
 
         # Remove unnecessary empty borders.
         x, y, bw, bh = cv2.boundingRect(mask)
 
-        return (
-            rotated[y:y + bh, x:x + bw],
-            mask[y:y + bh, x:x + bw]
-        )
+        rotated = rotated[y:y + bh, x:x + bw]
+        mask = mask[y:y + bh, x:x + bw]
+
+        # Account for the translation introduced by cropping.
+        matrix[:, 2] -= (x, y)
+
+        return rotated, mask, matrix
 
     def subpixel_peak(
         response: np.ndarray,
         x: int,
         y: int
-    ) -> float:
-        """Estimate the correlation peak using quadratic fitting."""
+    ) -> tuple[float, float, float]:
+        """
+        Estimate the subpixel position and value of a correlation
+        peak using quadratic interpolation.
+        """
 
         peak = float(response[y, x])
 
-        for left, right in (
-            (
-                response[y, x - 1],
-                response[y, x + 1]
-            ) if 0 < x < response.shape[1] - 1 else (peak, peak),
+        dx = 0.0
+        dy = 0.0
+        improvement = 0.0
 
-            (
-                response[y - 1, x],
-                response[y + 1, x]
-            ) if 0 < y < response.shape[0] - 1 else (peak, peak)
-        ):
+        def interpolate(left: float, right: float):
             if not np.isfinite([left, right]).all():
-                continue
+                return 0.0, 0.0
 
-            curvature = float(left + right - 2.0 * peak)
+            curvature = left + right - 2.0 * peak
 
-            if curvature < -1e-8:
-                offset = float(left - right) / (2.0 * curvature)
+            if curvature >= -1e-8:
+                return 0.0, 0.0
 
-                if abs(offset) <= 0.5:
-                    peak_increment = -0.5 * curvature * offset**2
-                    # Accumulate after fitting around the original peak.
-                    yield_increment = peak_increment
-                else:
-                    yield_increment = 0.0
+            offset = (left - right) / (2.0 * curvature)
 
-                # Store each axis correction independently.
-                if "corrections" not in locals():
-                    corrections = []
+            if abs(offset) > 0.5:
+                return 0.0, 0.0
 
-                corrections.append(yield_increment)
+            increment = -0.5 * curvature * offset**2
 
-        return peak + sum(locals().get("corrections", []))
+            return offset, increment
 
-    def evaluate_angle(angle: float) -> float:
-        """Evaluate the best template match at a given angle."""
+        # Horizontal interpolation.
+        if 0 < x < response.shape[1] - 1:
+            dx, increment = interpolate(
+                float(response[y, x - 1]),
+                float(response[y, x + 1])
+            )
 
-        rotated, mask = rotate_template(angle % 360.0)
+            improvement += increment
+
+        # Vertical interpolation.
+        if 0 < y < response.shape[0] - 1:
+            dy, increment = interpolate(
+                float(response[y - 1, x]),
+                float(response[y + 1, x])
+            )
+
+            improvement += increment
+
+        return peak + improvement, x + dx, y + dy
+
+    def evaluate_angle(
+        angle: float
+    ) -> tuple[float, np.ndarray | None]:
+        """Evaluate the correlation and bounding box at an angle."""
+
+        rotated, mask, matrix = rotate_template(angle % 360.0)
 
         rh, rw = rotated.shape[:2]
 
         if rh > sh or rw > sw or np.count_nonzero(mask) < 9:
-            return -np.inf
+            return -np.inf, None
 
         _, std = cv2.meanStdDev(rotated, mask=mask)
 
         if np.linalg.norm(std) < 1e-6:
-            return -np.inf
+            return -np.inf, None
 
         response = cv2.matchTemplate(
             source,
@@ -180,8 +208,7 @@ def find_template_angle(
             mask=mask
         )
 
-        # Remove invalid correlations caused by zero-variance regions
-        # or numerical instability.
+        # Remove invalid correlations.
         invalid = (
             ~np.isfinite(response)
             | (np.abs(response) > 1.001)
@@ -192,12 +219,22 @@ def find_template_angle(
         _, maximum, _, location = cv2.minMaxLoc(response)
 
         if not np.isfinite(maximum):
-            return -np.inf
+            return -np.inf, None
 
-        return subpixel_peak(response, *location)
+        # Estimate the subpixel position of the template.
+        score, x, y = subpixel_peak(response, *location)
 
-    # Determine the initial angular step from the template radius.
-    # Limit movement at the outermost corner to approximately 2 pixels.
+        # Incorporate the detected position into the transformation.
+        matrix[:, 2] += (x, y)
+
+        # Transform the original corners into source coordinates.
+        bounding_box = (
+            corners @ matrix[:, :2].T + matrix[:, 2]
+        )
+
+        return score, bounding_box.astype(np.float32)
+
+    # Determine the initial angular sampling interval.
     radius = np.hypot(w - 1, h - 1) / 2.0
 
     angular_step = min(3.0, np.degrees(2.0 / radius))
@@ -205,18 +242,20 @@ def find_template_angle(
     sample_count = int(np.ceil(360.0 / angular_step))
     angular_step = 360.0 / sample_count
 
-    # Perform a global angular search.
     best_angle = 0.0
     best_score = -np.inf
+    best_bounding_box = None
 
+    # Perform a global angular search.
     for angle in np.arange(sample_count) * angular_step:
-        score = evaluate_angle(angle)
+        score, bounding_box = evaluate_angle(angle)
 
         if score > best_score:
             best_score = score
             best_angle = angle
+            best_bounding_box = bounding_box
 
-    if not np.isfinite(best_score):
+    if best_bounding_box is None:
         raise ValueError("No valid template match was found.")
 
     # Progressively refine the angular estimate.
@@ -231,22 +270,54 @@ def find_template_angle(
         )
 
         for angle in candidates:
-            score = evaluate_angle(angle)
+            score, bounding_box = evaluate_angle(angle)
 
             if score > best_score:
                 best_score = score
                 best_angle = angle
+                best_bounding_box = bounding_box
 
-    result = np.float32(best_angle % 360.0)
+    # Normalize the resulting angle.
+    best_angle = np.float32(best_angle % 360.0)
 
-    # Prevent floating-point rounding from producing 360 degrees.
-    return result if result < 360.0 else np.float32(0.0)
+    if best_angle >= 360.0:
+        best_angle = np.float32(0.0)
+
+    return best_angle, best_bounding_box
+
+def draw_rotated_bounding_box(
+    source: np.ndarray,
+    bounding_box: np.ndarray,
+    color: tuple[int, int, int] = (0, 255, 0),
+    thickness: int = 2
+) -> np.ndarray:
+    """Draw an oriented bounding box on a copy of the source image."""
+
+    result = source.copy()
+
+    cv2.polylines(
+        result,
+        [np.round(bounding_box).astype(np.int32)],
+        isClosed=True,
+        color=color,
+        thickness=thickness,
+        lineType=cv2.LINE_AA
+    )
+
+    return result
 
 if __name__ == "__main__":
+    
     source = cv2.imread("source.png")
     template = cv2.imread("template.png")
 
-    angle = find_template_angle(source, template)
+    angle, bounding_box = find_template_angle(source, template)
 
-    print(f"Rotation: {angle:.4f}°")
-    print(type(angle))
+    result = draw_rotated_bounding_box(source, bounding_box)
+
+    print(f"Angle: {angle:.4f}°")
+    print(f"Bounding box:\n{bounding_box}")
+
+    cv2.imshow("Detected Symbol", result)
+    cv2.waitKey(0)
+    cv2.destroyAllWindows()
