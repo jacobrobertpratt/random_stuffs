@@ -950,6 +950,76 @@ def draw_rotated_bounding_box(
 
     return result
 
+import numpy as np
+from pathlib import Path
+
+
+def save_obb(
+    source: np.ndarray,
+    bounding_box: np.ndarray,
+    file_path: str | Path,
+    class_id: int = 0,
+    append: bool = False
+) -> None:
+    """
+    Save an oriented bounding box in Ultralytics YOLO OBB format.
+
+    Parameters
+    ----------
+    source : np.ndarray
+        Original source image.
+
+    bounding_box : np.ndarray
+        Four ordered corner coordinates with shape (4, 2).
+
+    file_path : str | Path
+        Destination annotation text file.
+
+    class_id : int
+        Zero-based object class index.
+
+    append : bool
+        Append to an existing annotation file instead of overwriting.
+    """
+
+    bounding_box = np.asarray(bounding_box, dtype=np.float64)
+
+    if bounding_box.shape != (4, 2):
+        raise ValueError("Bounding box must have shape (4, 2).")
+
+    if not np.isfinite(bounding_box).all():
+        raise ValueError("Bounding box contains invalid coordinates.")
+
+    if not isinstance(class_id, (int, np.integer)) or class_id < 0:
+        raise ValueError("Class ID must be a non-negative integer.")
+
+    height, width = source.shape[:2]
+
+    if height == 0 or width == 0:
+        raise ValueError("Source image cannot be empty.")
+
+    # Normalize coordinates relative to the source image dimensions.
+    normalized = bounding_box / np.array([width, height])
+
+    # Validate normalized coordinates.
+    if np.any(normalized < 0.0) or np.any(normalized > 1.0):
+        raise ValueError("Bounding box extends outside the source image.")
+
+    # Convert the coordinates to Ultralytics OBB text format.
+    coordinates = " ".join(
+        f"{value:.8f}" for value in normalized.flatten()
+    )
+
+    line = f"{class_id} {coordinates}\n"
+
+    # Create the destination directory if it does not exist.
+    file_path = Path(file_path)
+    file_path.parent.mkdir(parents=True, exist_ok=True)
+
+    # Write or append the annotation.
+    with file_path.open("a" if append else "w", encoding="utf-8") as file:
+        file.write(line)
+
 
 ''' 
 Max accuracy:
@@ -1002,6 +1072,13 @@ if __name__ == "__main__":
         source,
         bounding_box,
         angle        
+    )
+
+    save_obb(
+        source=source,
+        bounding_box=bounding_box,
+        file_path="labels/symbol.txt",
+        class_id=0
     )
 
     print(f"Angle: {angle:.4f}°")
